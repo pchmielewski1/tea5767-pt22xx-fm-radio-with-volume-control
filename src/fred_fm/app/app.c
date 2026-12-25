@@ -322,8 +322,8 @@ fail:
  *
  * Order:
  *  1) Set exit flags and join the tick worker (I2C/SD/redraw/RDS start-stop).
- *  2) Stop RDS hardware producer (TIM1 -> ADC1 -> DMA1_CH1 -> ISR).
- *  3) Stop and join RdsDspWorker thread.
+ *  2) RdsDspWorker stops the RDS hardware (TIM1 -> ADC1 -> DMA1_CH1 -> ISR).
+ *  3) Join RdsDspWorker thread.
  *  4) Stop and join RdsCaptureWrite thread, then release capture resources.
  *  5) Mute PT22xx and shut down PAM8406.
  *  6) Restore backlight and close NOTIFICATION record.
@@ -348,10 +348,8 @@ void fred_fm_free(FredFm* app) {
     rds_constellation_view_active = false;
     fred_fm_rds_worker_set_active(false);
 
-    /* Phase 2: stop hardware producer FIRST (TIM1 -> ADC1 -> DMA1_CH1 -> ISR). */
-    fred_fm_rds_adc_stop();
-
-    /* Phase 3: stop and join the DSP worker thread. */
+    /* Phases 2-3: the DSP worker stops TIM1 -> ADC1 -> DMA1_CH1 -> ISR itself
+     * (it owns the ADC mutex), then exits and is joined. */
     fred_fm_rds_dsp_worker_stop();
 
     /* Phase 4: stop and join the capture writer thread, then ensure any

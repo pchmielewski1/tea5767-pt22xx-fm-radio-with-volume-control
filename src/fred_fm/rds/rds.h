@@ -87,13 +87,10 @@ void fred_fm_rds_acquisition_block_callback(
     uint16_t adc_midpoint,
     void* context);
 
-/** Stop ADC acquisition (worker may still drain). */
-void fred_fm_rds_adc_stop(void);
-
 /** Spawn RdsDspWorker thread. */
 void fred_fm_rds_dsp_worker_start(void);
 
-/** Stop, join, and free RdsDspWorker thread. */
+/** Stop acquisition on RdsDspWorker, then join and free the thread. */
 void fred_fm_rds_dsp_worker_stop(void);
 
 /** Optional DSP symbol hook for constellation debug. */

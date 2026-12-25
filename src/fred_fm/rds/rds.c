@@ -25,8 +25,18 @@ FuriMutex* rds_ctrl_mutex = NULL;
 static volatile uint32_t rds_dsp_req_flags = 0U;
 static volatile int16_t rds_dsp_pending_offset_centihz = 0;
 static volatile bool rds_dsp_refresh_rate_force = false;
-static volatile bool rds_dsp_pause_requested = false;
-static volatile bool rds_dsp_paused = false;
+
+/* furi_hal_adc_acquire() takes a FreeRTOS mutex, so the thread that starts the
+ * acquisition must also stop it. RdsDspWorker does both; other threads post a
+ * command and wait for rds_dsp_cmd_done. Callers hold rds_ctrl_mutex. */
+typedef enum {
+    RdsDspCmdNone = 0,
+    RdsDspCmdStart,
+    RdsDspCmdStop,
+} RdsDspCmd;
+static volatile RdsDspCmd rds_dsp_cmd = RdsDspCmdNone;
+static FuriSemaphore* rds_dsp_cmd_done = NULL;
+
 static volatile RdsSyncState rds_sync_published = RdsSyncStateSearch;
 
 void fred_fm_rds_refresh_runtime_sample_rate(bool force_reset);
@@ -62,25 +72,14 @@ static void fred_fm_rds_dsp_post(uint32_t flags) {
     fred_fm_rds_dsp_wake();
 }
 
-static void fred_fm_rds_dsp_pause(void) {
-    if(!rds_dsp_worker_thread) {
-        rds_dsp_paused = true;
-        return;
-    }
+/** Run a pipeline command on RdsDspWorker and wait until it has completed. */
+static void fred_fm_rds_dsp_run_cmd(RdsDspCmd cmd) {
+    if(!rds_dsp_worker_thread) return;
 
-    rds_dsp_pause_requested = true;
+    rds_dsp_cmd = cmd;
     __DMB();
     fred_fm_rds_dsp_wake();
-    while(rds_dsp_worker_thread && !rds_dsp_paused) {
-        furi_delay_tick(1);
-    }
-}
-
-static void fred_fm_rds_dsp_resume(void) {
-    rds_dsp_paused = false;
-    rds_dsp_pause_requested = false;
-    __DMB();
-    fred_fm_rds_dsp_wake();
+    furi_check(furi_semaphore_acquire(rds_dsp_cmd_done, FuriWaitForever) == FuriStatusOk);
 }
 
 /** Apply UI/tick requests on the DSP worker between blocks. */
@@ -125,6 +124,7 @@ static void fred_fm_rds_dsp_apply_requests(void) {
     }
 }
 
+/** Reset decoder, DSP and acquisition. DSP worker only, or before it exists. */
 static void fred_fm_rds_init_decoder_state(void) {
     rds_core_set_tick_ms(&rds_core, furi_get_tick());
     rds_core_reset(&rds_core);
@@ -147,6 +147,23 @@ static void fred_fm_rds_init_decoder_state(void) {
     fred_fm_rds_bind_worker_notify();
 }
 
+/** Execute a pending start/stop command. DSP worker thread only. */
+static void fred_fm_rds_dsp_handle_cmd(void) {
+    const RdsDspCmd cmd = rds_dsp_cmd;
+    if(cmd == RdsDspCmdNone) return;
+
+    rds_acquisition_stop(&rds_acquisition);
+    if(cmd == RdsDspCmdStart) {
+        fred_fm_rds_init_decoder_state();
+        if(!rds_acquisition_start(&rds_acquisition)) {
+            FURI_LOG_E(TAG, "Failed to start RDS acquisition");
+        }
+    }
+
+    rds_dsp_cmd = RdsDspCmdNone;
+    furi_semaphore_release(rds_dsp_cmd_done);
+}
+
 /** Reset acquisition stats after tune or pipeline restart. */
 void fred_fm_rds_runtime_reset(void) {
     fred_fm_rds_dsp_post(RDS_DSP_REQ_ACQ_RESET);
@@ -158,9 +175,12 @@ void fred_fm_rds_pipeline_init(void) {
         rds_ctrl_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     }
 
+    if(!rds_dsp_cmd_done) {
+        rds_dsp_cmd_done = furi_semaphore_alloc(1, 0);
+    }
+
     rds_dsp_req_flags = 0U;
-    rds_dsp_pause_requested = false;
-    rds_dsp_paused = false;
+    rds_dsp_cmd = RdsDspCmdNone;
     fred_fm_rds_init_decoder_state();
 
     if(!fred_fm_rds_capture_writer_start()) {
@@ -172,17 +192,8 @@ void fred_fm_rds_pipeline_init(void) {
     fred_fm_rds_constellation_clear_history();
 }
 
-/** Init decoder, ADC/DMA, and capture writer (control thread only). */
+/** Start capture writer, then decoder and ADC/DMA. Caller holds rds_ctrl_mutex. */
 void fred_fm_rds_pipeline_start(void) {
-    fred_fm_rds_dsp_pause();
-    rds_acquisition_stop(&rds_acquisition);
-    fred_fm_rds_init_decoder_state();
-
-    if(!rds_acquisition_start(&rds_acquisition)) {
-        FURI_LOG_E(TAG, "Failed to start RDS acquisition");
-    }
-    fred_fm_rds_bind_worker_notify();
-
     if(!fred_fm_rds_capture_writer_start()) {
         FURI_LOG_E(TAG, "Failed to start RDS capture writer");
     }
@@ -190,7 +201,7 @@ void fred_fm_rds_pipeline_start(void) {
 
     fred_fm_rds_clear_station_name();
     fred_fm_rds_constellation_clear_history();
-    fred_fm_rds_dsp_resume();
+    fred_fm_rds_dsp_run_cmd(RdsDspCmdStart);
 }
 
 /** True when RDS decode or RDS Debug is enabled. */
@@ -228,17 +239,15 @@ void fred_fm_rds_apply_runtime_state(bool reset_decoder) {
         }
         fred_fm_rds_worker_set_active(true);
     } else {
-        /* Halt the hardware producer first, then wait until the DSP worker is
-         * between blocks. No per-block mutex is required. */
+        /* The worker stops the hardware producer between blocks, so once the
+         * command completes no block is being processed or delivered. */
         rds_pipeline_stopping = true;
         fred_fm_rds_worker_set_active(false);
-        fred_fm_rds_adc_stop();
-        fred_fm_rds_dsp_pause();
+        fred_fm_rds_dsp_run_cmd(RdsDspCmdStop);
         fred_fm_rds_capture_stop();
         if(reset_decoder) {
             fred_fm_rds_clear_station_name();
         }
-        fred_fm_rds_dsp_resume();
         rds_pipeline_stopping = false;
     }
 
@@ -475,37 +484,10 @@ void fred_fm_rds_acquisition_block_callback(
 }
 
 
-/** Stop ADC/DMA acquisition. */
-void fred_fm_rds_adc_stop(void) {
-    rds_acquisition_stop(&rds_acquisition);
-}
-
 /** Background thread: SD capture drain and periodic acquisition block drain. */
 int32_t fred_fm_rds_dsp_worker(void* context) {
     UNUSED(context);
     for(;;) {
-        if(fred_fm_app_exiting) {
-            break;
-        }
-
-        if(rds_dsp_pause_requested) {
-            rds_dsp_paused = true;
-            __DMB();
-            while(rds_dsp_pause_requested && !fred_fm_app_exiting) {
-                uint32_t pause_flags = furi_thread_flags_wait(
-                    RDS_DSP_WORKER_FLAG_TICK | RDS_DSP_WORKER_FLAG_STOP,
-                    FuriFlagWaitAny,
-                    FuriWaitForever);
-                if((pause_flags & FuriFlagError) == 0U &&
-                   (pause_flags & RDS_DSP_WORKER_FLAG_STOP) != 0U) {
-                    rds_dsp_paused = false;
-                    return 0;
-                }
-            }
-            rds_dsp_paused = false;
-            continue;
-        }
-
         uint32_t flags = furi_thread_flags_wait(
             RDS_DSP_WORKER_FLAG_TICK | RDS_DSP_WORKER_FLAG_STOP,
             FuriFlagWaitAny,
@@ -516,13 +498,11 @@ int32_t fred_fm_rds_dsp_worker(void* context) {
             break;
         }
 
-        if(fred_fm_app_exiting) {
-            break;
-        }
-
+        /* Must run even while exiting: the tick thread may be waiting on it. */
+        fred_fm_rds_dsp_handle_cmd();
         fred_fm_rds_dsp_apply_requests();
 
-        if(rds_pipeline_stopping || !rds_dsp_worker_active) {
+        if(fred_fm_app_exiting || rds_pipeline_stopping || !rds_dsp_worker_active) {
             continue;
         }
 
@@ -548,7 +528,8 @@ int32_t fred_fm_rds_dsp_worker(void* context) {
         rds_acquisition_on_timer_tick(&rds_acquisition, true);
         fred_fm_rds_process_events();
     }
-    rds_dsp_paused = true;
+
+    rds_acquisition_stop(&rds_acquisition);
     return 0;
 }
 
@@ -567,13 +548,11 @@ void fred_fm_rds_dsp_worker_start(void) {
     fred_fm_rds_bind_worker_notify();
 }
 
-/** Stop, join, and free the RDS DSP worker thread. */
+/** Join the RDS DSP worker; it stops ADC/DMA/ISR itself before returning. */
 void fred_fm_rds_dsp_worker_stop(void) {
     if(!rds_dsp_worker_thread) return;
 
     rds_dsp_worker_active = false;
-    rds_dsp_pause_requested = false;
-    rds_acquisition_set_worker_notify(&rds_acquisition, NULL, 0U);
     FuriThreadId dsp_wid = rds_dsp_worker_thread_id;
     if(!dsp_wid) {
         dsp_wid = furi_thread_get_id(rds_dsp_worker_thread);
@@ -585,7 +564,9 @@ void fred_fm_rds_dsp_worker_stop(void) {
     furi_thread_join(rds_dsp_worker_thread);
     furi_thread_free(rds_dsp_worker_thread);
     rds_dsp_worker_thread = NULL;
-    rds_dsp_paused = false;
+
+    furi_semaphore_free(rds_dsp_cmd_done);
+    rds_dsp_cmd_done = NULL;
 }
 
 /** Config: RDS decode on/off. */
