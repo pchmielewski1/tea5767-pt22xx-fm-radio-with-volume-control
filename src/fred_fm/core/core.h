@@ -15,9 +15,6 @@
 extern volatile bool fred_fm_app_exiting;
 extern volatile bool rds_pipeline_stopping;
 extern FuriMutex* state_mutex;
-#ifdef ENABLE_RDS
-extern FuriMutex* rds_dsp_mutex;
-#endif
 
 extern const uint8_t volume_values[2];
 extern const char* volume_names[2];
@@ -63,14 +60,6 @@ void fred_fm_state_lock(void);
 
 /** Release global state mutex. */
 void fred_fm_state_unlock(void);
-
-#ifdef ENABLE_RDS
-/** Acquire RDS DSP/core serialization mutex (lock order: rds_dsp_mutex -> state_mutex). */
-void fred_fm_rds_dsp_lock(void);
-
-/** Release RDS DSP/core serialization mutex. */
-void fred_fm_rds_dsp_unlock(void);
-#endif
 
 /** Current nominal tune frequency in 10 kHz units. */
 uint32_t fred_fm_get_current_freq_10khz(void);

@@ -36,11 +36,6 @@ FredFm* fred_fm_alloc() {
     state_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     if(!state_mutex) goto fail;
 
-#ifdef ENABLE_RDS
-    rds_dsp_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
-    if(!rds_dsp_mutex) goto fail;
-#endif
-
     fred_fm_presets_load();
     fred_fm_settings_load();
 
@@ -309,15 +304,9 @@ FredFm* fred_fm_alloc() {
     (void)fred_fm_pt_refresh_state(true);
     fred_fm_apply_audio_output_state();
 
-    // Periodic tick bound to ViewDispatcher's event loop (runs on the main app
-    // thread and stops synchronously when view_dispatcher_run() exits).
-    app->tick_timer = furi_event_loop_timer_alloc(
-        view_dispatcher_get_event_loop(app->view_dispatcher),
-        fred_fm_tick_callback,
-        FuriEventLoopTimerTypePeriodic,
-        app);
-    if(!app->tick_timer) goto fail;
-    furi_event_loop_timer_start(app->tick_timer, furi_ms_to_ticks(100));
+    // Periodic tick on a dedicated worker so I2C/SD work never blocks the UI
+    // thread and never shares FreeRTOS Tmr Svc with RDS.
+    if(!fred_fm_tick_worker_start(app)) goto fail;
 
     view_dispatcher_switch_to_view(app->view_dispatcher, FredFmViewSubmenu);
     return app;
@@ -332,7 +321,7 @@ fail:
  * allocation failure.
  *
  * Order:
- *  1) Set exit flags and free the event-loop tick timer.
+ *  1) Set exit flags and join the tick worker (I2C/SD/redraw/RDS start-stop).
  *  2) Stop RDS hardware producer (TIM1 -> ADC1 -> DMA1_CH1 -> ISR).
  *  3) Stop and join RdsDspWorker thread.
  *  4) Stop and join RdsCaptureWrite thread, then release capture resources.
@@ -350,15 +339,10 @@ void fred_fm_free(FredFm* app) {
     fred_fm_app_exiting = true;
     rds_pipeline_stopping = true;
 
-    /* Phase 1: stop and free the event-loop tick timer before freeing
-     * view_dispatcher. Because it runs on view_dispatcher's event loop,
-     * fred_fm_tick_callback cannot be running once view_dispatcher_run()
-     * has returned (or before it starts on alloc failure). */
-    if(app->tick_timer) {
-        furi_event_loop_timer_stop(app->tick_timer);
-        furi_event_loop_timer_free(app->tick_timer);
-        app->tick_timer = NULL;
-    }
+    /* Phase 1: join the tick worker before touching RDS hardware or views.
+     * The tick thread can start ADC, save SD, and redraw; joining it first
+     * guarantees those paths cannot restart the pipeline or touch freed views. */
+    fred_fm_tick_worker_stop(app);
 
 #ifdef ENABLE_RDS
     rds_constellation_view_active = false;
@@ -374,6 +358,11 @@ void fred_fm_free(FredFm* app) {
      * remaining capture resources (file, storage record, ring) are freed. */
     fred_fm_rds_capture_writer_stop();
     fred_fm_rds_capture_abort_cleanup();
+
+    if(rds_ctrl_mutex) {
+        furi_mutex_free(rds_ctrl_mutex);
+        rds_ctrl_mutex = NULL;
+    }
 #endif
 
     /* Phase 5: mute PT22xx and power down PAM8406. */
@@ -444,14 +433,8 @@ void fred_fm_free(FredFm* app) {
         app->gui = NULL;
     }
 
-    /* Phase 8: free mutexes — every ISR, timer, worker, and GUI callback has
+    /* Phase 8: free mutexes — every ISR, worker, and GUI callback has
      * now completed and been detached. */
-#ifdef ENABLE_RDS
-    if(rds_dsp_mutex) {
-        furi_mutex_free(rds_dsp_mutex);
-        rds_dsp_mutex = NULL;
-    }
-#endif
     if(state_mutex) {
         furi_mutex_free(state_mutex);
         state_mutex = NULL;

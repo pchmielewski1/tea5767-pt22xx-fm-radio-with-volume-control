@@ -3,15 +3,6 @@
 #include <limits.h>
 #include <string.h>
 
-#ifndef HOST_BUILD
-#include <furi.h>
-#define RDS_CORE_CRITICAL_ENTER() FURI_CRITICAL_ENTER()
-#define RDS_CORE_CRITICAL_EXIT() FURI_CRITICAL_EXIT()
-#else
-#define RDS_CORE_CRITICAL_ENTER() do {} while(0)
-#define RDS_CORE_CRITICAL_EXIT() do {} while(0)
-#endif
-
 #define RDS_POLY_10 0x5B9U
 #define RDS_DEFAULT_FLYWHEEL_LIMIT 20U
 #define RDS_BURST_CORRECTION_MAX_ENTRIES 120U
@@ -71,7 +62,6 @@ static void rds_core_emit_event(RDSCore* core, RdsEventType type) {
     event.uncorrectable_blocks = core->uncorrectable_blocks;
 
     // Keep newest events: if queue is full, drop the oldest one.
-    RDS_CORE_CRITICAL_ENTER();
     if(core->event_count >= RDS_EVENT_QUEUE_SIZE) {
         core->event_read_idx = (uint8_t)((core->event_read_idx + 1U) % RDS_EVENT_QUEUE_SIZE);
         core->event_count--;
@@ -82,7 +72,6 @@ static void rds_core_emit_event(RDSCore* core, RdsEventType type) {
     core->event_write_idx = (uint8_t)((core->event_write_idx + 1U) % RDS_EVENT_QUEUE_SIZE);
     core->event_count++;
     core->events_emitted++;
-    RDS_CORE_CRITICAL_EXIT();
 }
 
 static void rds_core_ensure_correction_table(void) {
@@ -854,18 +843,12 @@ void rds_core_handle_group(RDSCore* core, const RdsGroup* group) {
 }
 
 bool rds_core_pop_event(RDSCore* core, RdsEvent* event) {
-    if(!core || !event) return false;
+    if(!core || !event || core->event_count == 0U) return false;
 
-    bool has_event = false;
-    RDS_CORE_CRITICAL_ENTER();
-    if(core->event_count > 0U) {
-        *event = core->event_queue[core->event_read_idx];
-        core->event_read_idx = (uint8_t)((core->event_read_idx + 1U) % RDS_EVENT_QUEUE_SIZE);
-        core->event_count--;
-        has_event = true;
-    }
-    RDS_CORE_CRITICAL_EXIT();
-    return has_event;
+    *event = core->event_queue[core->event_read_idx];
+    core->event_read_idx = (uint8_t)((core->event_read_idx + 1U) % RDS_EVENT_QUEUE_SIZE);
+    core->event_count--;
+    return true;
 }
 
 RdsBlockType rds_core_next_block_type(RdsBlockType current) {

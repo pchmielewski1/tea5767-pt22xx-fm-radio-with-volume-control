@@ -445,7 +445,7 @@ void fred_fm_pt_chip_change(VariableItem* item) {
     fred_fm_settings_mark_dirty();
 }
 
-/** 100 ms event-loop tick on the main thread: I2C hot-plug, debounced SD saves, RDS housekeeping. */
+/** 100 ms tick worker: I2C hot-plug, debounced SD saves, redraw. Off the UI thread. */
 void fred_fm_tick_callback(void* context) {
     if(!context || fred_fm_app_exiting) return;
     FredFm* app = (FredFm*)context;
@@ -472,12 +472,6 @@ void fred_fm_tick_callback(void* context) {
         fred_fm_settings_save();
         last_settings_save = now;
     }
-
-#ifdef ENABLE_RDS
-    if(fred_fm_rds_pipeline_enabled()) {
-        fred_fm_rds_process_events();
-    }
-#endif
 
     // Debounced presets save (every ~2 s when dirty)
     static uint32_t last_presets_save = 0;
@@ -534,6 +528,8 @@ void fred_fm_tick_callback(void* context) {
         }
     }
 
+    if(fred_fm_app_exiting) return;
+
     // Trigger a redraw so the Listen view picks up fresh data
     if(app->listen_view) {
         fred_fm_redraw_listen_view(app->listen_view);
@@ -543,6 +539,57 @@ void fred_fm_tick_callback(void* context) {
         fred_fm_redraw_constellation_view(app->constellation_view);
     }
 #endif
+}
+
+/** Dedicated 100 ms tick thread; stops and joins deterministically on teardown. */
+int32_t fred_fm_tick_worker(void* context) {
+    FredFm* app = (FredFm*)context;
+    while(!fred_fm_app_exiting) {
+        uint32_t flags = furi_thread_flags_wait(
+            FRED_FM_TICK_WORKER_FLAG_WAKE | FRED_FM_TICK_WORKER_FLAG_STOP,
+            FuriFlagWaitAny,
+            FRED_FM_TICK_PERIOD_MS);
+        if((flags & FuriFlagError) == 0U && (flags & FRED_FM_TICK_WORKER_FLAG_STOP) != 0U) {
+            break;
+        }
+        if(fred_fm_app_exiting) {
+            break;
+        }
+        fred_fm_tick_callback(app);
+    }
+    return 0;
+}
+
+bool fred_fm_tick_worker_start(FredFm* app) {
+    if(!app) return false;
+    if(app->tick_thread) return true;
+
+    app->tick_thread = furi_thread_alloc_ex(
+        "FredFmTick", FRED_FM_TICK_WORKER_STACK_SIZE, fred_fm_tick_worker, app);
+    if(!app->tick_thread) {
+        return false;
+    }
+    furi_thread_set_priority(app->tick_thread, FuriThreadPriorityNormal);
+    furi_thread_start(app->tick_thread);
+    app->tick_thread_id = furi_thread_get_id(app->tick_thread);
+    return true;
+}
+
+void fred_fm_tick_worker_stop(FredFm* app) {
+    if(!app || !app->tick_thread) return;
+
+    FuriThreadId tick_id = app->tick_thread_id;
+    if(!tick_id) {
+        tick_id = furi_thread_get_id(app->tick_thread);
+    }
+    app->tick_thread_id = NULL;
+    if(tick_id) {
+        furi_thread_flags_set(
+            tick_id, FRED_FM_TICK_WORKER_FLAG_WAKE | FRED_FM_TICK_WORKER_FLAG_STOP);
+    }
+    furi_thread_join(app->tick_thread);
+    furi_thread_free(app->tick_thread);
+    app->tick_thread = NULL;
 }
 
 /** Main Listen screen (frequency, RDS PS, signal bars). */

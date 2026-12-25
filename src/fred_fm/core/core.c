@@ -97,7 +97,6 @@ RdsSyncState rds_sync_display = RdsSyncStateSearch;
 #define RDS_ADC_FIXED_MIDPOINT 2048U
 const GpioPin* rds_adc_pin = &gpio_ext_pa4;
 FuriHalAdcChannel rds_adc_channel = FuriHalAdcChannel9;
-FuriMutex* rds_dsp_mutex = NULL;
 volatile bool rds_dsp_worker_active = false;
 #define RDS_DSP_WORKER_STACK_SIZE 4096U
 #define RDS_DSP_WORKER_FLAG_TICK 0x01U
@@ -127,20 +126,6 @@ void fred_fm_state_unlock(void) {
         (void)furi_mutex_release(state_mutex);
     }
 }
-
-#ifdef ENABLE_RDS
-void fred_fm_rds_dsp_lock(void) {
-    if(rds_dsp_mutex) {
-        (void)furi_mutex_acquire(rds_dsp_mutex, FuriWaitForever);
-    }
-}
-
-void fred_fm_rds_dsp_unlock(void) {
-    if(rds_dsp_mutex) {
-        (void)furi_mutex_release(rds_dsp_mutex);
-    }
-}
-#endif
 
 /** Nominal tuned frequency in 10 kHz units (e.g. 8750 = 87.50 MHz). */
 uint32_t fred_fm_get_current_freq_10khz(void) {

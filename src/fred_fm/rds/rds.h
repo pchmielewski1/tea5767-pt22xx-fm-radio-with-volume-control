@@ -33,6 +33,7 @@ extern volatile bool rds_dsp_worker_active;
 extern FuriThread* rds_dsp_worker_thread;
 extern volatile FuriThreadId rds_dsp_worker_thread_id;
 extern uint8_t tea_i2c_failure_count;
+extern FuriMutex* rds_ctrl_mutex;
 
 /** Reset RDS globals and decoder/DSP handles. */
 void fred_fm_rds_runtime_reset(void);
@@ -73,10 +74,10 @@ void fred_fm_rds_update_ui_snapshot(void);
 /** Re-tune hook: reset decoder and sync offset from preset. */
 void fred_fm_rds_on_tuned_frequency_changed(void);
 
-/** Drain RDSCore event queue into UI strings/state. */
+/** Drain RDSCore event queue into UI strings/state. Worker thread only. */
 void fred_fm_rds_process_events(void);
 
-/** Run DSP + decoder on one deferred acquisition block. */
+/** Run DSP + decoder on one deferred acquisition block. Worker thread only. */
 void fred_fm_rds_process_adc_block(const uint16_t* samples, size_t count, uint16_t adc_midpoint);
 
 /** Deferred block callback registered with rds_acquisition. */

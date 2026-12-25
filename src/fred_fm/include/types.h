@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <furi.h>
 #include <gui/view_dispatcher.h>
 #include <gui/modules/submenu.h>
 #include <gui/modules/widget.h>
@@ -53,7 +54,8 @@ typedef struct FredFm {
     View* listen_view;
     View* constellation_view;
     Widget* widget_about;
-    FuriEventLoopTimer* tick_timer;
+    FuriThread* tick_thread;
+    volatile FuriThreadId tick_thread_id;
     bool pam_initialized;
     uint8_t views_added_mask;
 } FredFm;
