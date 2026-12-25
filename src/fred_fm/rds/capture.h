@@ -21,8 +21,11 @@ extern uint32_t rds_capture_written_blocks;
 extern uint32_t rds_capture_target_blocks;
 extern FuriThread* rds_capture_writer_thread;
 
-/** Stop capture and join writer when idle. */
+/** Stop capture and signal writer to abort active session. */
 void fred_fm_rds_capture_stop(void);
+
+/** Release any open capture file, storage handle, and ring buffer (call only when writer is stopped). */
+void fred_fm_rds_capture_abort_cleanup(void);
 
 /** Signal writer thread to exit and wait. */
 void fred_fm_rds_capture_writer_stop(void);

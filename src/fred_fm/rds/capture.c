@@ -71,13 +71,13 @@ uint16_t rds_capture_pending_peak_blocks = 0U;
 File* rds_capture_file = NULL;
 Storage* rds_capture_storage = NULL;
 FuriThread* rds_capture_writer_thread = NULL;
+static volatile FuriThreadId rds_capture_writer_thread_id = NULL;
 char rds_capture_file_path[RDS_CAPTURE_PATH_MAX] = {0};
 char rds_capture_meta_file_path[RDS_CAPTURE_PATH_MAX] = {0};
 uint32_t rds_capture_file_index = 0U;
 
 void fred_fm_rds_capture_signal_writer(uint32_t flags) {
-    if(!rds_capture_writer_thread) return;
-    FuriThreadId thread_id = furi_thread_get_id(rds_capture_writer_thread);
+    FuriThreadId thread_id = rds_capture_writer_thread_id;
     if(thread_id) {
         furi_thread_flags_set(thread_id, flags);
     }
@@ -413,8 +413,9 @@ void fred_fm_rds_capture_mark_done_deferred(void) {
 
 /** Begin RAW capture: allocate ring, open SD file, arm writer. */
 void fred_fm_rds_capture_start(void) {
-    if(rds_capture_active || rds_capture_finalize_pending) return;
-    if(!rds_capture_writer_thread) {
+    if(fred_fm_app_exiting || rds_pipeline_stopping) return;
+    if(rds_capture_active || rds_capture_finalize_pending || rds_capture_abort_pending) return;
+    if(!rds_capture_writer_thread || !rds_capture_writer_thread_id) {
         FURI_LOG_W(TAG, "ADC capture: writer thread unavailable");
         return;
     }
@@ -715,12 +716,6 @@ void fred_fm_rds_capture_finish(void) {
         (unsigned long)rds_capture_written_blocks,
         (unsigned long)rds_capture_target_blocks,
         rds_capture_error ? 1U : 0U);
-
-    /* Main thread owns ADC stop during pipeline teardown (avoid double-free). */
-    if(!fred_fm_rds_pipeline_enabled() && !rds_pipeline_stopping && !fred_fm_app_exiting) {
-        fred_fm_rds_timer_stop();
-        fred_fm_rds_adc_stop();
-    }
 }
 
 void fred_fm_rds_capture_abort_cleanup(void) {
@@ -732,7 +727,7 @@ void fred_fm_rds_capture_abort_cleanup(void) {
 int32_t fred_fm_rds_capture_writer_thread_callback(void* context) {
     UNUSED(context);
 
-    while(true) {
+    while(!fred_fm_app_exiting) {
         uint32_t flags = furi_thread_flags_wait(
             RDS_CAPTURE_WRITER_FLAG_WORK | RDS_CAPTURE_WRITER_FLAG_STOP,
             FuriFlagWaitAny,
@@ -741,7 +736,7 @@ int32_t fred_fm_rds_capture_writer_thread_callback(void* context) {
             continue;
         }
 
-        if(flags & RDS_CAPTURE_WRITER_FLAG_STOP) {
+        if((flags & RDS_CAPTURE_WRITER_FLAG_STOP) || fred_fm_app_exiting) {
             break;
         }
 
@@ -829,13 +824,22 @@ bool fred_fm_rds_capture_writer_start(void) {
 
     furi_thread_set_priority(rds_capture_writer_thread, RDS_CAPTURE_WRITER_PRIORITY);
     furi_thread_start(rds_capture_writer_thread);
+    rds_capture_writer_thread_id = furi_thread_get_id(rds_capture_writer_thread);
     return true;
 }
 
 void fred_fm_rds_capture_writer_stop(void) {
     if(!rds_capture_writer_thread) return;
 
-    fred_fm_rds_capture_signal_writer(RDS_CAPTURE_WRITER_FLAG_WORK | RDS_CAPTURE_WRITER_FLAG_STOP);
+    FuriThreadId writer_tid = rds_capture_writer_thread_id;
+    if(!writer_tid) {
+        writer_tid = furi_thread_get_id(rds_capture_writer_thread);
+    }
+    rds_capture_writer_thread_id = NULL;
+    if(writer_tid) {
+        furi_thread_flags_set(
+            writer_tid, RDS_CAPTURE_WRITER_FLAG_WORK | RDS_CAPTURE_WRITER_FLAG_STOP);
+    }
     furi_thread_join(rds_capture_writer_thread);
     furi_thread_free(rds_capture_writer_thread);
     rds_capture_writer_thread = NULL;
@@ -859,8 +863,13 @@ void fred_fm_rds_capture_flush_to_sd(void) {
 }
 
 #else /* !ENABLE_ADC_CAPTURE */
-inline void fred_fm_rds_capture_stop(void) {}
-inline void fred_fm_rds_capture_flush_to_sd(void) {}
+void fred_fm_rds_capture_stop(void) {}
+void fred_fm_rds_capture_abort_cleanup(void) {}
+void fred_fm_rds_capture_writer_stop(void) {}
+bool fred_fm_rds_capture_writer_start(void) {
+    return true;
+}
+void fred_fm_rds_capture_flush_to_sd(void) {}
 #endif /* ENABLE_ADC_CAPTURE */
 
 #endif

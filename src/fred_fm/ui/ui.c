@@ -18,9 +18,6 @@
 #include "src/fred_fm/rds/capture.h"
 #endif
 
-
-#include "src/fred_fm/app/app.h"
-
 /** Back on root submenu — only sets exit flag; teardown is in @ref fred_fm_free. */
 uint32_t fred_fm_navigation_exit_callback(void* context) {
     UNUSED(context);
@@ -448,7 +445,7 @@ void fred_fm_pt_chip_change(VariableItem* item) {
     fred_fm_settings_mark_dirty();
 }
 
-/** 250 ms timer: I2C hot-plug, debounced SD saves, RDS housekeeping. */
+/** 100 ms event-loop tick on the main thread: I2C hot-plug, debounced SD saves, RDS housekeeping. */
 void fred_fm_tick_callback(void* context) {
     if(!context || fred_fm_app_exiting) return;
     FredFm* app = (FredFm*)context;
@@ -490,8 +487,10 @@ void fred_fm_tick_callback(void* context) {
     }
 
     // TEA5767 heartbeat for hot-unplug (~2 s)
+    static bool first_tea_poll = true;
     static uint32_t last_tea_poll = 0U;
-    if((now - last_tea_poll) >= furi_ms_to_ticks(2000U)) {
+    if(first_tea_poll || (now - last_tea_poll) >= furi_ms_to_ticks(2000U)) {
+        first_tea_poll = false;
         last_tea_poll = now;
         uint8_t tea_buf[5];
         struct RADIO_INFO info;
@@ -505,13 +504,13 @@ void fred_fm_tick_callback(void* context) {
             tea_info_read_count++;
             fred_fm_state_unlock();
 
+#ifdef ENABLE_RDS
             if(!was_ready && fred_fm_rds_pipeline_enabled()) {
-                fred_fm_rds_pipeline_start();
-                // Start timer so worker can begin processing
-                if(rds_adc_timer_handle && !rds_adc_timer_running) {
-                    fred_fm_rds_timer_start();
-                }
+                fred_fm_rds_apply_runtime_state(true);
             }
+#else
+            UNUSED(was_ready);
+#endif
         } else {
             bool stop_rds = false;
             fred_fm_state_lock();
@@ -525,11 +524,14 @@ void fred_fm_tick_callback(void* context) {
             }
             fred_fm_state_unlock();
 
+#ifdef ENABLE_RDS
             if(stop_rds) {
                 fred_fm_rds_apply_runtime_state(false);
             }
+#else
+            UNUSED(stop_rds);
+#endif
         }
-        UNUSED(now);
     }
 
     // Trigger a redraw so the Listen view picks up fresh data
@@ -596,11 +598,14 @@ void fred_fm_view_draw_callback(Canvas* canvas, void* model) {
     elements_button_top_right(canvas, "Pre ");
     
     if(info_valid) {
+        uint32_t display_freq_10khz =
+            (nominal_freq_10khz >= 7600U && nominal_freq_10khz <= 10800U) ? nominal_freq_10khz :
+                                                                            8750U;
         snprintf(
             frequency_display,
             sizeof(frequency_display),
             "F: %.1f MHz",
-            (double)(((float)fred_fm_get_current_freq_10khz()) / 100.0f));
+            (double)(((float)display_freq_10khz) / 100.0f));
         canvas_draw_str(canvas, 10, 21, frequency_display);
 
         snprintf(signal_display, sizeof(signal_display), "RSSI:%d %s", info.signalLevel, info.signalQuality);

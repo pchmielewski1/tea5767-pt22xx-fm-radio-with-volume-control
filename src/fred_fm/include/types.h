@@ -31,6 +31,7 @@ typedef struct {
 } FredFmViewModel;
 
 typedef struct FredFm {
+    Gui* gui;
     ViewDispatcher* view_dispatcher;
     NotificationApp* notifications;
     Submenu* submenu;
@@ -52,8 +53,7 @@ typedef struct FredFm {
     View* listen_view;
     View* constellation_view;
     Widget* widget_about;
-    FuriTimer* tick_timer;
-#ifdef ENABLE_RDS
-    FuriTimer* rds_adc_timer;
-#endif
+    FuriEventLoopTimer* tick_timer;
+    bool pam_initialized;
+    uint8_t views_added_mask;
 } FredFm;

@@ -29,8 +29,7 @@ extern char rds_ps_display[RDS_PS_LEN + 1U];
 extern RdsSyncState rds_sync_display;
 extern const GpioPin* rds_adc_pin;
 extern FuriHalAdcChannel rds_adc_channel;
-extern FuriTimer* rds_adc_timer_handle;
-extern bool rds_adc_timer_running;
+extern volatile bool rds_dsp_worker_active;
 extern FuriThread* rds_dsp_worker_thread;
 extern volatile FuriThreadId rds_dsp_worker_thread_id;
 extern uint8_t tea_i2c_failure_count;
@@ -38,17 +37,17 @@ extern uint8_t tea_i2c_failure_count;
 /** Reset RDS globals and decoder/DSP handles. */
 void fred_fm_rds_runtime_reset(void);
 
-/** Start acquisition, DSP worker, and ADC timer when RDS enabled. */
+/** Initialize RDS decoder/DSP/acquisition structures and spawn idle worker threads. */
+void fred_fm_rds_pipeline_init(void);
+
+/** Start acquisition (ADC/DMA) and capture writer when RDS enabled. */
 void fred_fm_rds_pipeline_start(void);
 
 /** True while RDS pipeline is active and not stopping. */
 bool fred_fm_rds_pipeline_enabled(void);
 
-/** Start 2 ms timer that wakes RdsDspWorker. */
-void fred_fm_rds_timer_start(void);
-
-/** Stop ADC timer. */
-void fred_fm_rds_timer_stop(void);
+/** Enable or pause periodic DSP worker polling. */
+void fred_fm_rds_worker_set_active(bool active);
 
 /** Start/stop acquisition and optionally reset decoder. */
 void fred_fm_rds_apply_runtime_state(bool reset_decoder);
@@ -93,8 +92,8 @@ void fred_fm_rds_adc_stop(void);
 /** Spawn RdsDspWorker thread. */
 void fred_fm_rds_dsp_worker_start(void);
 
-/** 2 ms timer ISR callback; signals worker to drain pending blocks. */
-void fred_fm_rds_adc_timer_callback(void* context);
+/** Stop, join, and free RdsDspWorker thread. */
+void fred_fm_rds_dsp_worker_stop(void);
 
 /** Optional DSP symbol hook for constellation debug. */
 void fred_fm_rds_symbol_callback(
