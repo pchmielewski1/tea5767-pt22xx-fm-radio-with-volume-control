@@ -97,8 +97,7 @@ RdsSyncState rds_sync_display = RdsSyncStateSearch;
 #define RDS_ADC_FIXED_MIDPOINT 2048U
 const GpioPin* rds_adc_pin = &gpio_ext_pa4;
 FuriHalAdcChannel rds_adc_channel = FuriHalAdcChannel9;
-FuriTimer* rds_adc_timer_handle = NULL;
-bool rds_adc_timer_running = false;
+volatile bool rds_dsp_worker_active = false;
 #define RDS_DSP_WORKER_STACK_SIZE 4096U
 #define RDS_DSP_WORKER_FLAG_TICK 0x01U
 #define RDS_DSP_WORKER_FLAG_STOP 0x02U
@@ -425,7 +424,8 @@ void fred_fm_seek_step(bool direction_up) {
     furi_delay_ms(SEEK_SETTLE_DELAY_MS);
     uint8_t tea_buffer[5];
     uint32_t wait_start = furi_get_tick();
-    while((furi_get_tick() - wait_start) < furi_ms_to_ticks(SEEK_READY_TIMEOUT_MS)) {
+    while(!fred_fm_app_exiting &&
+          (furi_get_tick() - wait_start) < furi_ms_to_ticks(SEEK_READY_TIMEOUT_MS)) {
         if(tea5767_read_registers(tea_buffer)) {
             bool ready = (tea_buffer[0] & 0x80) != 0;
             if(ready) {
@@ -434,6 +434,7 @@ void fred_fm_seek_step(bool direction_up) {
         }
         furi_delay_ms(SEEK_READY_POLL_MS);
     }
+    if(fred_fm_app_exiting) return;
 
     fred_fm_sync_nominal_frequency_from_hardware();
     fred_fm_rds_on_tuned_frequency_changed();

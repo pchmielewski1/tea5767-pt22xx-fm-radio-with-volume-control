@@ -6,8 +6,8 @@
  * Each logical block is RDS_ACQ_BLOCK_SAMPLES (1024), ~8.192 ms apart.
  *
  * DMA ISR: optional realtime_block_callback (ISR-safe, bounded) or enqueue to the
- * pending ring. Deferred drain: fred_fm RdsDspWorker in src/fred_fm/rds/rds.c
- * calls rds_acquisition_on_timer_tick() every RDS_ACQ_TIMER_MS and runs
+ * pending ring, then wake the DSP worker. Deferred drain: fred_fm RdsDspWorker
+ * waits on thread flags and calls rds_acquisition_on_timer_tick() to run
  * block_callback (RDS DSP + decode) off the hot path.
  */
 #pragma once
@@ -62,11 +62,15 @@ typedef struct {
     const GpioPin* pin;
     FuriHalAdcChannel channel;
     FuriHalAdcHandle* adc_handle;
+    bool tim1_bus_owned;
+    volatile bool running;
     uint16_t dma_buffer[RDS_ACQ_DMA_BUFFER_SAMPLES];
     RdsAcquisitionBlockCallback block_callback;
     void* callback_context;
     RdsAcquisitionRealtimeBlockCallback realtime_block_callback;
     void* realtime_callback_context;
+    volatile FuriThreadId worker_thread_id;
+    volatile uint32_t worker_wake_flag;
     uint32_t start_tick;
     uint32_t last_tick;
     uint32_t sample_count;
@@ -92,6 +96,12 @@ void rds_acquisition_set_realtime_block_callback(
     RdsAcquisition* acquisition,
     RdsAcquisitionRealtimeBlockCallback realtime_block_callback,
     void* realtime_callback_context);
+
+/** Cache the DSP worker thread ID used by the DMA ISR to wake drain/decode. */
+void rds_acquisition_set_worker_notify(
+    RdsAcquisition* acquisition,
+    FuriThreadId thread_id,
+    uint32_t wake_flag);
 
 /** Clear pending ring and runtime counters. */
 void rds_acquisition_reset(RdsAcquisition* acquisition);
