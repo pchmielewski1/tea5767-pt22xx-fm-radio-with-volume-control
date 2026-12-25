@@ -47,7 +47,7 @@ void fred_fm_rds_pipeline_start(void);
 /** True while RDS pipeline is active and not stopping. */
 bool fred_fm_rds_pipeline_enabled(void);
 
-/** Enable or pause periodic DSP worker polling. */
+/** Enable or idle the DSP worker; DMA ISR wakes it while acquisition runs. */
 void fred_fm_rds_worker_set_active(bool active);
 
 /** Start/stop acquisition and optionally reset decoder. */

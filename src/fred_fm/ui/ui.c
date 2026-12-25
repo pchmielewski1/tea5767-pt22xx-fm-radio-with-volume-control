@@ -253,6 +253,7 @@ bool fred_fm_constellation_view_input_callback(InputEvent* event, void* context)
 #if ENABLE_ADC_CAPTURE
         if(!rds_capture_active && !rds_capture_finalize_pending) {
             rds_capture_requested = true;
+            fred_fm_rds_worker_set_active(true);
             fred_fm_feedback_success();
         }
 #endif

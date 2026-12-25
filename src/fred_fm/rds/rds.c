@@ -27,6 +27,7 @@ static volatile int16_t rds_dsp_pending_offset_centihz = 0;
 static volatile bool rds_dsp_refresh_rate_force = false;
 static volatile bool rds_dsp_pause_requested = false;
 static volatile bool rds_dsp_paused = false;
+static volatile RdsSyncState rds_sync_published = RdsSyncStateSearch;
 
 void fred_fm_rds_refresh_runtime_sample_rate(bool force_reset);
 
@@ -47,6 +48,11 @@ static void fred_fm_rds_dsp_wake(void) {
     if(id) {
         furi_thread_flags_set(id, RDS_DSP_WORKER_FLAG_TICK);
     }
+}
+
+static void fred_fm_rds_bind_worker_notify(void) {
+    rds_acquisition_set_worker_notify(
+        &rds_acquisition, rds_dsp_worker_thread_id, RDS_DSP_WORKER_FLAG_TICK);
 }
 
 static void fred_fm_rds_dsp_post(uint32_t flags) {
@@ -138,6 +144,7 @@ static void fred_fm_rds_init_decoder_state(void) {
         &rds_acquisition,
         fred_fm_rds_acquisition_realtime_block_callback,
         NULL);
+    fred_fm_rds_bind_worker_notify();
 }
 
 /** Reset acquisition stats after tune or pipeline restart. */
@@ -174,6 +181,7 @@ void fred_fm_rds_pipeline_start(void) {
     if(!rds_acquisition_start(&rds_acquisition)) {
         FURI_LOG_E(TAG, "Failed to start RDS acquisition");
     }
+    fred_fm_rds_bind_worker_notify();
 
     if(!fred_fm_rds_capture_writer_start()) {
         FURI_LOG_E(TAG, "Failed to start RDS capture writer");
@@ -190,7 +198,7 @@ bool fred_fm_rds_pipeline_enabled(void) {
     return rds_enabled || rds_debug_enabled;
 }
 
-/** Enable or pause periodic DSP worker polling. */
+/** Enable or idle the DSP worker; DMA ISR wakes it while acquisition runs. */
 void fred_fm_rds_worker_set_active(bool active) {
     rds_dsp_worker_active = active;
     if(active) {
@@ -244,6 +252,7 @@ void fred_fm_rds_clear_station_name(void) {
     memset(rds_ps_display, 0, sizeof(rds_ps_display));
     rds_sync_display = RdsSyncStateSearch;
     fred_fm_state_unlock();
+    rds_sync_published = RdsSyncStateSearch;
 }
 
 void fred_fm_rds_constellation_clear_history_locked(void) {
@@ -326,9 +335,15 @@ void fred_fm_rds_sync_offset_from_current_frequency(void) {
 
 /** Copy decoder sync state into UI-safe snapshot. Worker thread only. */
 void fred_fm_rds_update_ui_snapshot(void) {
+    RdsSyncState sync_state = rds_core.sync_state;
+    if(sync_state == rds_sync_published) {
+        return;
+    }
+
     fred_fm_state_lock();
-    rds_sync_display = rds_core.sync_state;
+    rds_sync_display = sync_state;
     fred_fm_state_unlock();
+    rds_sync_published = sync_state;
 }
 
 /** Pick DSP sample rate from acquisition stats or default. */
@@ -398,19 +413,32 @@ void fred_fm_rds_on_tuned_frequency_changed(void) {
 /** Drain decoder events (PS updates). DSP worker thread only. */
 void fred_fm_rds_process_events(void) {
     RdsEvent event;
+    bool ps_updated = false;
+    char ps_local[RDS_PS_LEN + 1U];
+    RdsSyncState sync_state;
 
     rds_core_set_tick_ms(&rds_core, furi_get_tick());
 
     while(rds_core_pop_event(&rds_core, &event)) {
         if(event.type == RdsEventTypePsUpdated) {
-            fred_fm_state_lock();
-            memcpy(rds_ps_display, event.ps, RDS_PS_LEN);
-            rds_ps_display[RDS_PS_LEN] = '\0';
-            fred_fm_state_unlock();
+            memcpy(ps_local, event.ps, RDS_PS_LEN);
+            ps_local[RDS_PS_LEN] = '\0';
+            ps_updated = true;
         }
     }
 
-    fred_fm_rds_update_ui_snapshot();
+    sync_state = rds_core.sync_state;
+    if(!ps_updated && sync_state == rds_sync_published) {
+        return;
+    }
+
+    fred_fm_state_lock();
+    if(ps_updated) {
+        memcpy(rds_ps_display, ps_local, sizeof(ps_local));
+    }
+    rds_sync_display = sync_state;
+    fred_fm_state_unlock();
+    rds_sync_published = sync_state;
 }
 
 /** Per-block ADC handler: optional capture, else RDS DSP. No mutex on this path. */
@@ -478,15 +506,11 @@ int32_t fred_fm_rds_dsp_worker(void* context) {
             continue;
         }
 
-        uint32_t timeout =
-            rds_dsp_worker_active ? RDS_ACQ_TIMER_MS : FuriWaitForever;
         uint32_t flags = furi_thread_flags_wait(
             RDS_DSP_WORKER_FLAG_TICK | RDS_DSP_WORKER_FLAG_STOP,
             FuriFlagWaitAny,
-            timeout);
-        if(flags == (uint32_t)FuriFlagErrorTimeout) {
-            /* Periodic 2 ms wake while RDS acquisition is active. */
-        } else if((flags & FuriFlagError) != 0U) {
+            FuriWaitForever);
+        if((flags & FuriFlagError) != 0U) {
             continue;
         } else if((flags & RDS_DSP_WORKER_FLAG_STOP) != 0U) {
             break;
@@ -530,13 +554,17 @@ int32_t fred_fm_rds_dsp_worker(void* context) {
 
 /** Spawn the RDS DSP / capture worker thread. */
 void fred_fm_rds_dsp_worker_start(void) {
-    if(rds_dsp_worker_thread) return;
+    if(rds_dsp_worker_thread) {
+        fred_fm_rds_bind_worker_notify();
+        return;
+    }
     rds_dsp_worker_thread =
         furi_thread_alloc_ex("RdsDspWorker", RDS_DSP_WORKER_STACK_SIZE, fred_fm_rds_dsp_worker, NULL);
     if(!rds_dsp_worker_thread) return;
     furi_thread_set_priority(rds_dsp_worker_thread, FuriThreadPriorityLow);
     furi_thread_start(rds_dsp_worker_thread);
     rds_dsp_worker_thread_id = furi_thread_get_id(rds_dsp_worker_thread);
+    fred_fm_rds_bind_worker_notify();
 }
 
 /** Stop, join, and free the RDS DSP worker thread. */
@@ -545,6 +573,7 @@ void fred_fm_rds_dsp_worker_stop(void) {
 
     rds_dsp_worker_active = false;
     rds_dsp_pause_requested = false;
+    rds_acquisition_set_worker_notify(&rds_acquisition, NULL, 0U);
     FuriThreadId dsp_wid = rds_dsp_worker_thread_id;
     if(!dsp_wid) {
         dsp_wid = furi_thread_get_id(rds_dsp_worker_thread);

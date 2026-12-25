@@ -278,6 +278,13 @@ static bool rds_acquisition_try_realtime_block(
         acquisition->realtime_callback_context);
 }
 
+static void rds_acquisition_notify_worker(RdsAcquisition* acquisition) {
+    FuriThreadId thread_id = acquisition ? acquisition->worker_thread_id : NULL;
+    if(thread_id && acquisition->worker_wake_flag) {
+        furi_thread_flags_set(thread_id, acquisition->worker_wake_flag);
+    }
+}
+
 static void rds_acquisition_dma_isr(void* context) {
     RdsAcquisition* acquisition = context;
     if(!acquisition || !acquisition->running) {
@@ -311,6 +318,10 @@ static void rds_acquisition_dma_isr(void* context) {
         if(pending_blocks > acquisition->stats.pending_peak_blocks) {
             acquisition->stats.pending_peak_blocks = pending_blocks;
         }
+        /* Wake once per 1024-sample block (~8.192 ms). Capture realtime path
+         * consumes the block without queueing, but the DSP worker still needs
+         * to start/flush capture and drain any deferred backlog. */
+        rds_acquisition_notify_worker(acquisition);
     }
 
     if(LL_DMA_IsActiveFlag_TC1(RDS_ADC_DMA_INSTANCE)) {
@@ -330,6 +341,7 @@ static void rds_acquisition_dma_isr(void* context) {
         if(pending_blocks > acquisition->stats.pending_peak_blocks) {
             acquisition->stats.pending_peak_blocks = pending_blocks;
         }
+        rds_acquisition_notify_worker(acquisition);
     }
 
     if(LL_ADC_IsActiveFlag_OVR(ADC1)) {
@@ -388,6 +400,17 @@ void rds_acquisition_set_realtime_block_callback(
     acquisition->realtime_block_callback = realtime_block_callback;
     acquisition->realtime_callback_context = realtime_callback_context;
     FURI_CRITICAL_EXIT();
+}
+
+void rds_acquisition_set_worker_notify(
+    RdsAcquisition* acquisition,
+    FuriThreadId thread_id,
+    uint32_t wake_flag) {
+    if(!acquisition) return;
+
+    acquisition->worker_wake_flag = wake_flag;
+    __DMB();
+    acquisition->worker_thread_id = thread_id;
 }
 
 void rds_acquisition_reset(RdsAcquisition* acquisition) {
@@ -470,6 +493,7 @@ void rds_acquisition_stop(RdsAcquisition* acquisition) {
     __DMB();
 
     if(!acquisition->adc_handle) {
+        acquisition->worker_thread_id = NULL;
         return;
     }
 
@@ -507,6 +531,7 @@ void rds_acquisition_stop(RdsAcquisition* acquisition) {
     NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
     __DSB();
     __ISB();
+    acquisition->worker_thread_id = NULL;
 
     /* 5. Restore TIM1 bus clock state if we enabled it. */
     if(acquisition->tim1_bus_owned && furi_hal_bus_is_enabled(FuriHalBusTIM1)) {
