@@ -76,7 +76,9 @@ static uint32_t rds_acquisition_map_channel(FuriHalAdcChannel channel) {
     }
 }
 
-static uint32_t rds_acquisition_configure_timer_rate(uint32_t target_rate_hz) {
+static uint32_t rds_acquisition_configure_timer_rate(
+    RdsAcquisition* acquisition,
+    uint32_t target_rate_hz) {
     uint32_t divider = (RDS_ADC_TRIGGER_TIMER_CLK_HZ + (target_rate_hz / 2U)) / target_rate_hz;
     if(divider < 1U) divider = 1U;
 
@@ -85,6 +87,9 @@ static uint32_t rds_acquisition_configure_timer_rate(uint32_t target_rate_hz) {
 
     if(!furi_hal_bus_is_enabled(FuriHalBusTIM1)) {
         furi_hal_bus_enable(FuriHalBusTIM1);
+        if(acquisition) {
+            acquisition->tim1_bus_owned = true;
+        }
     }
 
     LL_TIM_DisableCounter(RDS_ADC_TRIGGER_TIMER);
@@ -235,6 +240,13 @@ static void rds_acquisition_dma_configure(RdsAcquisition* acquisition) {
     LL_DMA_ClearFlag_HT1(RDS_ADC_DMA_INSTANCE);
     LL_DMA_ClearFlag_TC1(RDS_ADC_DMA_INSTANCE);
     LL_DMA_ClearFlag_TE1(RDS_ADC_DMA_INSTANCE);
+}
+
+static void rds_acquisition_dma_enable(void) {
+    LL_DMA_ClearFlag_GI1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_HT1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_TC1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_TE1(RDS_ADC_DMA_INSTANCE);
 
     LL_DMA_EnableIT_HT(RDS_ADC_DMA_INSTANCE, RDS_ADC_DMA_CHANNEL);
     LL_DMA_EnableIT_TC(RDS_ADC_DMA_INSTANCE, RDS_ADC_DMA_CHANNEL);
@@ -268,7 +280,18 @@ static bool rds_acquisition_try_realtime_block(
 
 static void rds_acquisition_dma_isr(void* context) {
     RdsAcquisition* acquisition = context;
-    if(!acquisition || !acquisition->stats.running) return;
+    if(!acquisition || !acquisition->running) {
+        /* Always clear level-triggered DMA/ADC flags to prevent an IRQ storm
+         * if an interrupt fires during the brief window while stopping. */
+        LL_DMA_ClearFlag_GI1(RDS_ADC_DMA_INSTANCE);
+        LL_DMA_ClearFlag_HT1(RDS_ADC_DMA_INSTANCE);
+        LL_DMA_ClearFlag_TC1(RDS_ADC_DMA_INSTANCE);
+        LL_DMA_ClearFlag_TE1(RDS_ADC_DMA_INSTANCE);
+        if(LL_ADC_IsActiveFlag_OVR(ADC1)) {
+            LL_ADC_ClearFlag_OVR(ADC1);
+        }
+        return;
+    }
 
     if(LL_DMA_IsActiveFlag_TE1(RDS_ADC_DMA_INSTANCE)) {
         LL_DMA_ClearFlag_TE1(RDS_ADC_DMA_INSTANCE);
@@ -338,6 +361,10 @@ void rds_acquisition_init(
     void* callback_context) {
     if(!acquisition) return;
 
+    if(acquisition->adc_handle) {
+        rds_acquisition_stop(acquisition);
+    }
+
     memset(acquisition, 0, sizeof(*acquisition));
     acquisition->pin = pin;
     acquisition->channel = channel;
@@ -357,13 +384,16 @@ void rds_acquisition_set_realtime_block_callback(
     void* realtime_callback_context) {
     if(!acquisition) return;
 
+    FURI_CRITICAL_ENTER();
     acquisition->realtime_block_callback = realtime_block_callback;
     acquisition->realtime_callback_context = realtime_callback_context;
+    FURI_CRITICAL_EXIT();
 }
 
 void rds_acquisition_reset(RdsAcquisition* acquisition) {
     if(!acquisition) return;
 
+    FURI_CRITICAL_ENTER();
     acquisition->start_tick = furi_get_tick();
     acquisition->last_tick = acquisition->start_tick;
     acquisition->sample_count = 0U;
@@ -382,11 +412,13 @@ void rds_acquisition_reset(RdsAcquisition* acquisition) {
     acquisition->stats.pending_peak_blocks = 0U;
     acquisition->stats.ring_overrun_count = 0U;
     acquisition->stats.adc_overrun_count = 0U;
+    FURI_CRITICAL_EXIT();
 }
 
 bool rds_acquisition_start(RdsAcquisition* acquisition) {
     if(!acquisition) return false;
     if(acquisition->adc_handle) {
+        acquisition->running = true;
         acquisition->stats.running = true;
         return true;
     }
@@ -395,6 +427,7 @@ bool rds_acquisition_start(RdsAcquisition* acquisition) {
 
     acquisition->adc_handle = furi_hal_adc_acquire();
     if(!acquisition->adc_handle) {
+        acquisition->running = false;
         acquisition->stats.running = false;
         return false;
     }
@@ -408,39 +441,86 @@ bool rds_acquisition_start(RdsAcquisition* acquisition) {
 
     rds_acquisition_reset(acquisition);
     acquisition->stats.configured_sample_rate_hz =
-        rds_acquisition_configure_timer_rate(RDS_ACQ_TARGET_SAMPLE_RATE_HZ);
+        rds_acquisition_configure_timer_rate(acquisition, RDS_ACQ_TARGET_SAMPLE_RATE_HZ);
 
     rds_acquisition_adc_configure_regular_channel(acquisition);
     rds_acquisition_dma_configure(acquisition);
+
+    /* Register ISR before enabling DMA interrupts, ADC conversion, and TIM1. */
+    acquisition->running = true;
+    acquisition->stats.running = true;
+    __DMB();
     furi_hal_interrupt_set_isr(
         FuriHalInterruptIdDma1Ch1,
         rds_acquisition_dma_isr,
         acquisition);
 
+    rds_acquisition_dma_enable();
     LL_ADC_REG_StartConversion(ADC1);
     rds_acquisition_timer_start();
 
-    acquisition->stats.running = true;
     return true;
 }
 
 void rds_acquisition_stop(RdsAcquisition* acquisition) {
     if(!acquisition) return;
 
+    acquisition->running = false;
     acquisition->stats.running = false;
-    furi_hal_interrupt_set_isr(FuriHalInterruptIdDma1Ch1, NULL, NULL);
-    rds_acquisition_timer_stop();
-    LL_ADC_REG_StopConversion(ADC1);
-    rds_acquisition_dma_disable();
+    __DMB();
 
-    if(acquisition->adc_handle) {
-        furi_hal_adc_release(acquisition->adc_handle);
-        acquisition->adc_handle = NULL;
+    if(!acquisition->adc_handle) {
+        return;
     }
+
+    /* 1. Stop TIM1 trigger so no new ADC conversions start. */
+    rds_acquisition_timer_stop();
+
+    /* 2. Stop ADC1 conversion and restore default trigger/DMA settings. */
+    if(LL_ADC_REG_IsConversionOngoing(ADC1)) {
+        LL_ADC_REG_StopConversion(ADC1);
+        uint32_t timeout = 10000U;
+        while((LL_ADC_REG_IsStopConversionOngoing(ADC1) || LL_ADC_REG_IsConversionOngoing(ADC1)) &&
+              timeout--) {
+            __NOP();
+        }
+    }
+    LL_ADC_REG_SetDMATransfer(ADC1, LL_ADC_REG_DMA_TRANSFER_NONE);
+    LL_ADC_REG_SetTriggerSource(ADC1, LL_ADC_REG_TRIG_SOFTWARE);
+    LL_ADC_ClearFlag_OVR(ADC1);
+
+    /* 3. Disable DMA1_CH1 interrupts and channel, wait for halt, clear flags. */
+    rds_acquisition_dma_disable();
+    {
+        uint32_t timeout = 10000U;
+        while(LL_DMA_IsEnabledChannel(RDS_ADC_DMA_INSTANCE, RDS_ADC_DMA_CHANNEL) && timeout--) {
+            __NOP();
+        }
+    }
+    LL_DMA_ClearFlag_GI1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_HT1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_TC1(RDS_ADC_DMA_INSTANCE);
+    LL_DMA_ClearFlag_TE1(RDS_ADC_DMA_INSTANCE);
+
+    /* 4. Unregister ISR only after DMA/ADC/TIM1 can no longer assert requests. */
+    furi_hal_interrupt_set_isr(FuriHalInterruptIdDma1Ch1, NULL, NULL);
+    NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+    __DSB();
+    __ISB();
+
+    /* 5. Restore TIM1 bus clock state if we enabled it. */
+    if(acquisition->tim1_bus_owned && furi_hal_bus_is_enabled(FuriHalBusTIM1)) {
+        furi_hal_bus_disable(FuriHalBusTIM1);
+    }
+    acquisition->tim1_bus_owned = false;
+
+    /* 6. Release ADC1 handle. */
+    furi_hal_adc_release(acquisition->adc_handle);
+    acquisition->adc_handle = NULL;
 }
 
 void rds_acquisition_on_timer_tick(RdsAcquisition* acquisition, bool drain_all_pending) {
-    if(!acquisition || !acquisition->adc_handle || !acquisition->stats.running) return;
+    if(!acquisition || !acquisition->adc_handle || !acquisition->running) return;
 
     acquisition->timer_ticks++;
     acquisition->last_tick = furi_get_tick();
@@ -459,15 +539,13 @@ void rds_acquisition_on_timer_tick(RdsAcquisition* acquisition, bool drain_all_p
         }
     }
 
-    while(rds_acquisition_pop_pending_block_copy(acquisition, block_copy)) {
+    while(acquisition->running && rds_acquisition_pop_pending_block_copy(acquisition, block_copy)) {
         acquisition->sample_count += RDS_ACQ_BLOCK_SAMPLES;
         acquisition->stats.delivered_blocks++;
-        if(acquisition->block_callback) {
-            acquisition->block_callback(
-                block_copy,
-                RDS_ACQ_BLOCK_SAMPLES,
-                acquisition->stats.adc_midpoint,
-                acquisition->callback_context);
+        RdsAcquisitionBlockCallback cb = acquisition->block_callback;
+        void* cb_ctx = acquisition->callback_context;
+        if(cb) {
+            cb(block_copy, RDS_ACQ_BLOCK_SAMPLES, acquisition->stats.adc_midpoint, cb_ctx);
         }
 
         delivered_blocks++;

@@ -62,6 +62,8 @@ typedef struct {
     const GpioPin* pin;
     FuriHalAdcChannel channel;
     FuriHalAdcHandle* adc_handle;
+    bool tim1_bus_owned;
+    volatile bool running;
     uint16_t dma_buffer[RDS_ACQ_DMA_BUFFER_SAMPLES];
     RdsAcquisitionBlockCallback block_callback;
     void* callback_context;

@@ -1134,9 +1134,11 @@ void rds_dsp_process_u16_samples(
                 dsp->prev_i_symbol = symbol_i;
                 dsp->prev_q_symbol = symbol_q;
                 dsp->symbol_count++;
-                if(dsp->symbol_callback) {
-                    dsp->symbol_callback(
-                        dsp->symbol_callback_context,
+                RdsDspSymbolCallback symbol_cb = dsp->symbol_callback;
+                void* symbol_ctx = dsp->symbol_callback_context;
+                if(symbol_cb) {
+                    symbol_cb(
+                        symbol_ctx,
                         symbol_i,
                         symbol_q,
 #if RDS_EXTRA_DIAGNOSTICS_ENABLED
